@@ -6,6 +6,6 @@ Short stories written as NeatNotes notes. Once a day, GitHub posts the next appr
 - `queue.json` the order. Only stories with `"approved": true` are posted
 - `posted.json` what has been posted, with links
 - `.github/workflows/post.yml` the daily timer
-- `connect.sh` connects the Instagram account (run again about every 50 days, when the connection is about to run out)
+- `connect.sh` connects the Instagram account (run again only if the token runs out or stops working)
 
 To test without publishing: Actions → Post next story → Run workflow → `check`.

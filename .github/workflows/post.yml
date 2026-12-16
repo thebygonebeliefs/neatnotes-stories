@@ -34,7 +34,7 @@ jobs:
           MODE: ${{ github.event_name == 'schedule' && 'post' || inputs.mode }}
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
           IG_USERNAME: ${{ vars.IG_USERNAME }}
-          IG_TOKEN_DATE: ${{ vars.IG_TOKEN_DATE }}
+          IG_TOKEN_EXPIRES: ${{ vars.IG_TOKEN_EXPIRES }}
       - name: Save what was posted
         if: always()
         run: |

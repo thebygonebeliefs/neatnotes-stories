@@ -11,7 +11,7 @@ import datetime, json, os, sys, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-API = os.environ.get("IG_API", "https://graph.instagram.com/v27.0")
+API = os.environ.get("IG_API", "https://graph.facebook.com/v27.0")
 TOKEN = os.environ.get("IG_TOKEN", "").strip()
 WAIT = float(os.environ.get("IG_WAIT", "5"))
 
@@ -80,12 +80,13 @@ def main(mode):
     if not TOKEN:
         print("::notice::Instagram is not connected yet (run connect.sh). Nothing was posted.")
         return
-    me = call("GET", "me", fields="user_id,username")
-    me = me["data"][0] if isinstance(me.get("data"), list) else me
+    accounts = call("GET", "me/assigned_instagram_accounts", fields="id,username", limit=50).get("data", [])
     expected = os.environ.get("IG_USERNAME", "").strip().lstrip("@").lower()
-    if not expected or me["username"].lower() != expected:
-        sys.exit(f"The token belongs to @{me['username']}, but this is set up for @{expected or '(nobody)'}. Nothing was posted.")
-    user = me["user_id"]
+    me = next((a for a in accounts if expected and a["username"].lower() == expected), None)
+    if not me:
+        found = ", ".join("@" + a["username"] for a in accounts) or "no account"
+        sys.exit(f"The token is for {found}, but this is set up for @{expected or '(nobody)'}. Nothing was posted.")
+    user = me["id"]
     print(f"Signed in as @{me['username']}")
 
     done = {p["slug"] for p in json.loads((HERE / "posted.json").read_text())}
@@ -136,9 +137,9 @@ def main(mode):
 
 
 def token_reminder():
-    day = os.environ.get("IG_TOKEN_DATE", "").strip()
-    if TOKEN and day:
-        left = 60 - (datetime.date.today() - datetime.date.fromisoformat(day)).days
+    day = os.environ.get("IG_TOKEN_EXPIRES", "").strip()        # a date, or "never"
+    if TOKEN and day[:1].isdigit():
+        left = (datetime.date.fromisoformat(day) - datetime.date.today()).days
         if left <= 10:
             sys.exit(f"The Instagram connection runs out in {max(left, 0)} days. Make a new token and run connect.sh again.")
 
