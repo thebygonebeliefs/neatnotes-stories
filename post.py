@@ -2,13 +2,15 @@
 """Posts the next approved story to Instagram as a swipe slideshow. Run by .github/workflows/post.yml.
 
     python3 post.py check    sign in, upload the slides to Instagram, but publish nothing
-    python3 post.py post     the same, then publish
+    python3 post.py post     the daily run: publish at the time in settings.json, one story a day at most
+    python3 post.py now      publish the next approved story straight away
 
 Needs IG_TOKEN (secret) and IG_USERNAME (the only account it may post to).
 queue.json decides the order; a story is only posted when "approved" is true.
 """
 import datetime, json, os, sys, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 API = os.environ.get("IG_API", "https://graph.facebook.com/v27.0")
@@ -18,6 +20,30 @@ WAIT = float(os.environ.get("IG_WAIT", "5"))
 
 class ApiError(Exception):
     pass
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def due_today():
+    """When today's story should go out, or None if there is nothing to do in this run."""
+    s = json.loads((HERE / "settings.json").read_text())
+    here = now().astimezone(ZoneInfo(s["timezone"]))
+    if here.date() < datetime.date.fromisoformat(s["first_day"]):
+        print(f"::notice::Posting starts on {s['first_day']}. Nothing was posted.")
+        return None
+    for p in json.loads((HERE / "posted.json").read_text()):
+        when = datetime.datetime.strptime(p["when"], "%Y-%m-%dT%H:%M:%S%z")
+        if when.astimezone(here.tzinfo).date() == here.date():
+            print(f"::notice::Today's story is already out ({p['slug']}).")
+            return None
+    hour, minute = map(int, s["post_time"].split(":"))
+    due = here.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if due - here > datetime.timedelta(minutes=80):
+        print(f"::notice::Too early: the next story goes out at {s['post_time']}. Nothing was posted.")
+        return None
+    return due
 
 
 def call(method, path, tries=3, **params):
@@ -75,10 +101,13 @@ def remember(slug, media):
 
 
 def main(mode):
-    if mode not in ("check", "post"):
+    if mode not in ("check", "post", "now"):
         sys.exit(__doc__)
     if not TOKEN:
         print("::notice::Instagram is not connected yet (run connect.sh). Nothing was posted.")
+        return
+    due = due_today() if mode == "post" else None
+    if mode == "post" and not due:
         return
     accounts = call("GET", "me/assigned_instagram_accounts", fields="id,username", limit=50).get("data", [])
     expected = os.environ.get("IG_USERNAME", "").strip().lstrip("@").lower()
@@ -104,7 +133,7 @@ def main(mode):
     already = find_post(user, caption)
     if already:                                  # published earlier, but that run could not save its note
         print(f"::notice::{slug} is already on Instagram: {already.get('permalink')}. Not posting it twice.")
-        if mode == "post":
+        if mode != "check":
             remember(slug, already)
         return
 
@@ -121,6 +150,9 @@ def main(mode):
         print(f"::notice::Check passed: {slug} is ready for @{me['username']}. Nothing was posted.")
         return
 
+    if due and due > now():                      # GitHub's timer is started early because it often runs late
+        print(f"Everything is ready. Waiting until {due:%H:%M}", flush=True)
+        time.sleep((due - now()).total_seconds())
     try:
         media = call("POST", f"{user}/media_publish", tries=1, creation_id=post)   # never retried: it could post twice
         try:
