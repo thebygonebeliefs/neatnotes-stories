@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Posts the next approved story to Instagram as a swipe slideshow. Run by .github/workflows/post.yml.
+
+    python3 post.py check    sign in, upload the slides to Instagram, but publish nothing
+    python3 post.py post     the same, then publish
+
+Needs IG_TOKEN (secret) and IG_USERNAME (the only account it may post to).
+queue.json decides the order; a story is only posted when "approved" is true.
+"""
+import datetime, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+API = os.environ.get("IG_API", "https://graph.instagram.com/v27.0")
+TOKEN = os.environ.get("IG_TOKEN", "").strip()
+WAIT = float(os.environ.get("IG_WAIT", "5"))
+
+
+class ApiError(Exception):
+    pass
+
+
+def call(method, path, tries=3, **params):
+    data = urllib.parse.urlencode(params)
+    url = f"{API}/{path}" + (f"?{data}" if method == "GET" and data else "")
+    for left in range(tries - 1, -1, -1):
+        req = urllib.request.Request(url, method=method, data=data.encode() if method == "POST" else None,
+                                     headers={"Authorization": f"Bearer {TOKEN}"})
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            try:
+                msg = json.loads(body)["error"]
+                msg = msg.get("error_user_msg") or msg.get("message") or body
+            except (ValueError, KeyError, AttributeError):
+                msg = body[:300]
+            if e.code < 500 or not left:
+                raise ApiError(f"Instagram said ({e.code}): {msg}") from None
+        except (urllib.error.URLError, TimeoutError) as e:
+            if not left:
+                raise ApiError(f"could not reach Instagram: {e}") from None
+        time.sleep(WAIT)
+
+
+def same(a, b):
+    return " ".join((a or "").split()) == " ".join((b or "").split())
+
+
+def find_post(user, caption):
+    """The account's own recent post with this caption, if there is one."""
+    for m in call("GET", f"{user}/media", fields="id,caption,permalink,timestamp", limit=50).get("data", []):
+        if same(m.get("caption"), caption):
+            return m
+
+
+def wait_ready(container):
+    for _ in range(40):
+        status = call("GET", container, fields="status_code").get("status_code")
+        if status == "FINISHED":
+            return
+        if status in ("ERROR", "EXPIRED"):
+            raise ApiError(f"Instagram could not process an upload ({status})")
+        time.sleep(WAIT)
+    raise ApiError("Instagram took too long to process the slides")
+
+
+def remember(slug, media):
+    path = HERE / "posted.json"
+    log = json.loads(path.read_text())
+    log.append({"slug": slug, "id": media.get("id"), "link": media.get("permalink"),
+                "when": media.get("timestamp") or datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")})
+    path.write_text(json.dumps(log, indent=2) + "\n")
+
+
+def main(mode):
+    if mode not in ("check", "post"):
+        sys.exit(__doc__)
+    if not TOKEN:
+        print("::notice::Instagram is not connected yet (run connect.sh). Nothing was posted.")
+        return
+    me = call("GET", "me", fields="user_id,username")
+    me = me["data"][0] if isinstance(me.get("data"), list) else me
+    expected = os.environ.get("IG_USERNAME", "").strip().lstrip("@").lower()
+    if not expected or me["username"].lower() != expected:
+        sys.exit(f"The token belongs to @{me['username']}, but this is set up for @{expected or '(nobody)'}. Nothing was posted.")
+    user = me["user_id"]
+    print(f"Signed in as @{me['username']}")
+
+    done = {p["slug"] for p in json.loads((HERE / "posted.json").read_text())}
+    todo = [q["slug"] for q in json.loads((HERE / "queue.json").read_text()) if q.get("approved") is True and q["slug"] not in done]
+    if not todo:
+        print("::notice::No approved stories are waiting. Nothing was posted.")
+        return
+    slug = todo[0]
+    caption = (HERE / "posts" / slug / "caption.txt").read_text(encoding="utf-8").strip()
+    slides = sorted((HERE / "posts" / slug).glob("slide_*.jpg"))
+    if not 2 <= len(slides) <= 20:
+        sys.exit(f"{slug} has {len(slides)} slides; Instagram allows 2 to 20")
+    print(f"Next story: {slug} ({len(slides)} slides)")
+
+    already = find_post(user, caption)
+    if already:                                  # published earlier, but that run could not save its note
+        print(f"::notice::{slug} is already on Instagram: {already.get('permalink')}. Not posting it twice.")
+        if mode == "post":
+            remember(slug, already)
+        return
+
+    base = os.environ["IMAGE_BASE"].rstrip("/")
+    children = []
+    for s in slides:
+        children.append(call("POST", f"{user}/media", image_url=f"{base}/posts/{slug}/{s.name}", is_carousel_item="true")["id"])
+    for c in children:
+        wait_ready(c)
+    post = call("POST", f"{user}/media", media_type="CAROUSEL", children=",".join(children), caption=caption)["id"]
+    wait_ready(post)
+    print("Instagram accepted all the slides and the caption")
+    if mode == "check":
+        print(f"::notice::Check passed: {slug} is ready for @{me['username']}. Nothing was posted.")
+        return
+
+    try:
+        media = call("POST", f"{user}/media_publish", tries=1, creation_id=post)   # never retried: it could post twice
+        try:
+            media = call("GET", media["id"], fields="id,permalink,timestamp")
+        except ApiError:
+            pass                                 # it is posted, only the link is missing
+    except ApiError as e:
+        time.sleep(WAIT)
+        media = find_post(user, caption)         # an error can come back even though the post went up
+        if not media:
+            raise e
+    remember(slug, media)
+    print(f"::notice::Posted {slug}: {media.get('permalink')} ({len(todo) - 1} approved stories left)")
+
+
+def token_reminder():
+    day = os.environ.get("IG_TOKEN_DATE", "").strip()
+    if TOKEN and day:
+        left = 60 - (datetime.date.today() - datetime.date.fromisoformat(day)).days
+        if left <= 10:
+            sys.exit(f"The Instagram connection runs out in {max(left, 0)} days. Make a new token and run connect.sh again.")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1] if len(sys.argv) > 1 else "")
+    except ApiError as e:
+        sys.exit(f"{e}. Nothing more was done.")
+    token_reminder()
