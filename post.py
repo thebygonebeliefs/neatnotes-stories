@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Posts the next approved story to Instagram as a swipe slideshow. Run by .github/workflows/post.yml.
 
-    python3 post.py check    sign in, upload the slides to Instagram, but publish nothing
-    python3 post.py post     the daily run: publish at the time in settings.json, one story a day at most
+    python3 post.py check    sign in, upload every waiting story to Instagram, but publish nothing
+    python3 post.py post     the daily run: publish at the time in settings.json, with the gap between posts that settings.json asks for
     python3 post.py now      publish the next approved story straight away
 
 Needs IG_TOKEN (secret) and IG_USERNAME (the only account it may post to).
-queue.json decides the order; a story is only posted when "approved" is true.
+queue.json decides the order; a story is only posted when "approved" is true, and not before its "from" date if it has one.
 """
 import datetime, json, os, sys, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
@@ -35,8 +35,13 @@ def due_today():
         return None
     for p in json.loads((HERE / "posted.json").read_text()):
         when = datetime.datetime.strptime(p["when"], "%Y-%m-%dT%H:%M:%S%z")
-        if when.astimezone(here.tzinfo).date() == here.date():
+        last = when.astimezone(here.tzinfo).date()
+        if last == here.date():
             print(f"::notice::Today's story is already out ({p['slug']}).")
+            return None
+        free = last + datetime.timedelta(days=s.get("days_between_posts", 1))
+        if here.date() < free:
+            print(f"::notice::{p['slug']} went out on {last}, so the next story waits until {free}. Nothing was posted.")
             return None
     hour, minute = map(int, s["post_time"].split(":"))
     due = here.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -119,11 +124,23 @@ def main(mode):
     print(f"Signed in as @{me['username']}")
 
     done = {p["slug"] for p in json.loads((HERE / "posted.json").read_text())}
-    todo = [q["slug"] for q in json.loads((HERE / "queue.json").read_text()) if q.get("approved") is True and q["slug"] not in done]
+    todo = [q for q in json.loads((HERE / "queue.json").read_text()) if q.get("approved") is True and q["slug"] not in done]
+    if mode == "check":
+        for q in todo:
+            send(user, q["slug"], mode, None)
+            print(f"{q['slug']} goes out on {q['from']} or later" if q.get("from") else f"{q['slug']} goes out in its turn")
+    else:
+        today = now().astimezone(ZoneInfo(json.loads((HERE / "settings.json").read_text())["timezone"])).date()
+        ready = [q for q in todo if not q.get("from") or datetime.date.fromisoformat(q["from"]) <= today]
+        if ready:
+            return send(user, ready[0]["slug"], mode, due)
+        if todo:
+            print(f"::notice::The next story, {todo[0]['slug']}, waits until {todo[0]['from']}. Nothing was posted.")
     if not todo:
         print("::notice::No approved stories are waiting. Nothing was posted.")
-        return
-    slug = todo[0]
+
+
+def send(user, slug, mode, due):
     caption = (HERE / "posts" / slug / "caption.txt").read_text(encoding="utf-8").strip()
     slides = sorted((HERE / "posts" / slug).glob("slide_*.jpg"))
     if not 2 <= len(slides) <= 20:
@@ -147,7 +164,7 @@ def main(mode):
     wait_ready(post)
     print("Instagram accepted all the slides and the caption")
     if mode == "check":
-        print(f"::notice::Check passed: {slug} is ready for @{me['username']}. Nothing was posted.")
+        print(f"::notice::Check passed: {slug} is ready. Nothing was posted.")
         return
 
     if due and due > now():                      # GitHub's timer is started early because it often runs late
@@ -165,7 +182,7 @@ def main(mode):
         if not media:
             raise e
     remember(slug, media)
-    print(f"::notice::Posted {slug}: {media.get('permalink')} ({len(todo) - 1} approved stories left)")
+    print(f"::notice::Posted {slug}: {media.get('permalink')}")
 
 
 def token_reminder():

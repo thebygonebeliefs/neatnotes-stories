@@ -1,5 +1,6 @@
 {
   "post_time": "06:30",
   "timezone": "Asia/Kolkata",
-  "first_day": "2026-12-17"
+  "first_day": "2026-12-17",
+  "days_between_posts": 2
 }
